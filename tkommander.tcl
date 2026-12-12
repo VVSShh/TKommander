@@ -721,8 +721,11 @@ proc fm::up {{side ""}} {
 proc fm::cdRoot {} {
     variable active
     variable P
-    set root [lindex [file split $P($active,path)] 0]
-    cd $active $root
+    set dir [file normalize $P($active,path)]
+    while {[file dirname $dir] ne $dir} {
+        set dir [file dirname $dir]
+    }
+    cd $active $dir
 }
 
 proc fm::cdHome {} {
@@ -761,11 +764,17 @@ proc fm::onDouble {w x y} {
 
 proc fm::openExternal {path} {
     if {$::tcl_platform(platform) eq "windows"} {
-        catch {exec {*}[auto_execok start] "" [file nativename $path] &} e
+        if {[catch {exec {*}[auto_execok start] "" [file nativename $path] &} e]} {
+            err "Cannot open:\n$path\n\n$e"
+        }
     } elseif {$::tcl_platform(os) eq "Darwin"} {
-        catch {exec open $path >/dev/null 2>/dev/null &} e
+        if {[catch {exec open $path >/dev/null 2>/dev/null &} e]} {
+            err "Cannot open:\n$path\n\n$e"
+        }
     } else {
-        catch {exec xdg-open $path >/dev/null 2>/dev/null &} e
+        if {[catch {exec xdg-open $path >/dev/null 2>/dev/null &} e]} {
+            err "Cannot open:\n$path\n\n$e"
+        }
     }
 }
 
@@ -1001,16 +1010,61 @@ proc fm::typeAhead {side ch state} {
 # ---------------------------------------------------------------------------
 
 proc fm::copyItem {from to} {
-    set fromIsDir [expr {[file isdirectory $from] && [file type $from] ne "link"}]
-    if {$fromIsDir && [file isdirectory $to]} {
-        # Merge into an existing directory.
-        foreach c [listDir $from] {
-            copyItem $c [file join $to [file tail $c]]
-        }
-    } else {
-        if {$fromIsDir && [pathExists $to]} { file delete -force -- $to }
-        file copy -force -- $from $to
+    set from [file normalize $from]
+    set to [file normalize $to]
+
+    if {[catch {file lstat $from st}]} {
+        error "Cannot inspect source: $from"
     }
+
+    # Copying a file or link to a parent directory means "place it inside".
+    # If the destination already has the source's name and is itself a
+    # directory, it is a conflict rather than a request to create a child.
+    if {$st(type) ne "directory" && [file isdirectory $to] &&
+        [file tail $to] ne [file tail $from]} {
+        set to [file join $to [file tail $from]]
+    }
+
+    if {$st(type) eq "link"} {
+        if {[pathExists $to]} {
+            if {[file isdirectory $to] && [file type $to] ne "link"} {
+                error "Cannot overwrite directory with link: $to"
+            }
+            file delete -force -- $to
+        }
+        if {[catch {file link -symbolic $to [file readlink $from]} e]} {
+            error "Cannot copy symbolic link $from: $e"
+        }
+        return
+    }
+
+    if {$st(type) eq "directory"} {
+        if {[file isdirectory $to]} {
+            # Merge into an existing directory.
+            foreach c [listDir $from] {
+                copyItem $c [file join $to [file tail $c]]
+            }
+        } else {
+            if {[pathExists $to]} { file delete -force -- $to }
+            file mkdir $to
+            foreach c [listDir $from] {
+                copyItem $c [file join $to [file tail $c]]
+            }
+        }
+        return
+    }
+
+    if {[pathExists $to]} {
+        if {[file isdirectory $to]} {
+            error "Cannot overwrite directory with file: $to"
+        }
+        file delete -force -- $to
+    }
+    set parent [file dirname $to]
+    if {![file isdirectory $parent]} {
+        error "Destination directory does not exist: $parent"
+    }
+    file copy -force -- $from $to
 }
 
 proc fm::moveItem {from to} {
@@ -1178,6 +1232,12 @@ proc fm::actRename {} {
     if {$new eq "" || $new eq $old} return
     set from [file join $P($active,path) $old]
     set to   [absPath $P($active,path) $new]
+    set nfrom [file normalize $from]
+    set nto [file normalize $to]
+    if {[file isdirectory $from] && [string first "$nfrom/" "$nto/"] == 0} {
+        err "Cannot rename a directory into itself:\n$to"
+        return
+    }
     if {[pathExists $to]} {
         set r [tk_messageBox -type yesno -icon warning -message "\"$to\" already exists. Overwrite?"]
         if {$r ne "yes"} return
@@ -1411,10 +1471,15 @@ proc fm::saveConfig {} {
         bookmarks $bookmarks geometry [wm geometry .] active $active \
         sortl [list $P(left,sort) $P(left,rev)] \
         sortr [list $P(right,sort) $P(right,rev)]]
-    catch {
-        set fd [open $cfgFile w]
+    set dir [file dirname $cfgFile]
+    if {[catch {
+        set tmp [file join $dir ".tkommander.conf.[pid].[clock clicks].tmp"]
+        set fd [open $tmp w]
         puts $fd $d
         close $fd
+        file rename -force -- $tmp $cfgFile
+    }]} {
+        catch {file delete -force -- $tmp}
     }
 }
 
