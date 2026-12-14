@@ -11,7 +11,11 @@
 # Press F1 inside the program for the list of key bindings.
 #
 
-package require Tk 8.6
+if {![info exists ::fm::noMain]} {
+    package require Tk 8.6
+} elseif {![catch {package present Tk}]} {
+    # Tk already loaded (e.g. GUI tests running under wish)
+}
 
 namespace eval fm {
     variable appName   "TKommander"
@@ -28,7 +32,12 @@ namespace eval fm {
     variable winCount  0
     variable saveSerial 0
     variable promptDone 0
+    variable overwriteChoice ""
     variable cancelFlag 0
+    variable menuSort  name
+    variable menuRev   0
+    variable hexMap    {}
+    variable asciiMap  {}
     variable ibg #d9d9d9
     variable ifg black
     variable P         ;# per-panel state: P(side,key)
@@ -67,17 +76,26 @@ proc fm::permString {mode isdir islink} {
     set s [expr {$islink ? "l" : ($isdir ? "d" : "-")}]
     set bits {r w x}
     for {set i 8} {$i >= 0} {incr i -1} {
-        if {($mode >> $i) & 1} {
-            append s [lindex $bits [expr {(8 - $i) % 3}]]
-        } else {
-            append s -
+        set ch [expr {(($mode >> $i) & 1) ? [lindex $bits [expr {(8 - $i) % 3}]] : "-"}]
+        if {$i == 6 && (($mode >> 11) & 1)} {
+            set ch [expr {$ch eq "x" ? "s" : "S"}]
+        } elseif {$i == 3 && (($mode >> 10) & 1)} {
+            set ch [expr {$ch eq "x" ? "s" : "S"}]
+        } elseif {$i == 0 && (($mode >> 9) & 1)} {
+            set ch [expr {$ch eq "x" ? "t" : "T"}]
         }
+        append s $ch
     }
     return $s
 }
 
 proc fm::absPath {base path} {
-    if {[string index $path 0] eq "~"} { return [file normalize $path] }
+    if {[string index $path 0] eq "~"} {
+        if {![catch {file normalize $path} res]} {
+            return $res
+        }
+        return [file normalize [file join $base "./$path"]]
+    }
     return [file normalize [file join $base $path]]
 }
 
@@ -88,7 +106,43 @@ proc fm::pathExists {path} {
     return [expr {![catch {file lstat $path st}]}]
 }
 
+# True when $path is an actual directory (not a symbolic link to a directory).
+proc fm::isRealDir {path} {
+    if {[catch {file lstat $path st}]} { return 0 }
+    return [expr {$st(type) eq "directory"}]
+}
+
+# True when $candidate is equal to $ancestor or inside $ancestor.
+# Both paths should be normalized.
+proc fm::isSubpath {ancestor candidate} {
+    set a [string trimright $ancestor /]
+    set c [string trimright $candidate /]
+    if {$a eq ""} {
+        # Root directory "/" is an ancestor of every absolute Unix path.
+        return [expr {[string index $candidate 0] eq "/"}]
+    }
+    if {$c eq $a} { return 1 }
+    return [expr {[string first "$a/" $c] == 0}]
+}
+
+# File extension for sorting: dotfiles without a second dot (e.g. ".bashrc")
+# have no extension rather than treating the whole name as an extension.
+proc fm::fileExt {name} {
+    if {[string index $name 0] eq "."} {
+        set rest [string range $name 1 end]
+        if {[string first . $rest] < 0} { return "" }
+        return [file extension $rest]
+    }
+    return [file extension $name]
+}
+
 proc fm::shellQuote {s} {
+    if {$::tcl_platform(platform) eq "windows"} {
+        if {[regexp {[\s"&|<>^()%!]} $s]} {
+            return "\"[string map [list \" \\\"] $s]\""
+        }
+        return $s
+    }
     if {[regexp {[^A-Za-z0-9_./+=@:-]} $s]} {
         return "'[string map [list ' {'\''}] $s]'"
     }
@@ -156,7 +210,12 @@ proc fm::prompt {title msg {init ""}} {
     pack $w.l -fill x -padx 10 -pady {10 4}
     pack $w.e -fill x -padx 10
     pack $w.b -fill x -padx 6
-    bind $w <Return> {set fm::promptDone 1}
+    bind $w.e <Return> {set fm::promptDone 1}
+    bind $w.e <KP_Enter> {set fm::promptDone 1}
+    bind $w.b.ok <Return> {set fm::promptDone 1}
+    bind $w.b.ok <KP_Enter> {set fm::promptDone 1}
+    bind $w.b.cancel <Return> {set fm::promptDone -1}
+    bind $w.b.cancel <KP_Enter> {set fm::promptDone -1}
     bind $w <Escape> {set fm::promptDone -1}
     wm protocol $w WM_DELETE_WINDOW {set fm::promptDone -1}
     set promptDone 0
@@ -168,7 +227,44 @@ proc fm::prompt {title msg {init ""}} {
     $w.e icursor end
     vwait fm::promptDone
     set res ""
-    if {$promptDone == 1} { set res [$w.e get] }
+    if {$promptDone == 1 && [winfo exists $w.e]} { set res [$w.e get] }
+    catch {grab release $w}
+    destroy $w
+    return $res
+}
+
+# Modal overwrite confirmation. Returns one of: overwrite, all, skip, cancel.
+proc fm::confirmOverwrite {path {parent .}} {
+    variable overwriteChoice
+    set w .ask
+    destroy $w
+    toplevel $w
+    wm title $w "Confirm overwrite"
+    if {[winfo exists $parent]} { wm transient $w $parent }
+    ttk::label $w.l -text "\"$path\"\nalready exists.\n\nOverwrite it?" \
+        -justify left -wraplength 460
+    ttk::frame $w.b
+    ttk::button $w.b.ow   -text "Overwrite"     -command {set fm::overwriteChoice overwrite}
+    ttk::button $w.b.all  -text "Overwrite All" -command {set fm::overwriteChoice all}
+    ttk::button $w.b.skip -text "Skip"          -command {set fm::overwriteChoice skip}
+    ttk::button $w.b.can  -text "Cancel"        -command {set fm::overwriteChoice cancel}
+    pack $w.b.ow $w.b.all $w.b.skip $w.b.can -side left -padx 4 -pady 6
+    pack $w.l -fill x -padx 12 -pady {12 6}
+    pack $w.b -padx 8 -pady {0 6}
+    foreach {btn choice} {ow overwrite all all skip skip can cancel} {
+        bind $w.b.$btn <Return>   [list set fm::overwriteChoice $choice]
+        bind $w.b.$btn <KP_Enter> [list set fm::overwriteChoice $choice]
+    }
+    bind $w <Escape> {set fm::overwriteChoice cancel}
+    wm protocol $w WM_DELETE_WINDOW {set fm::overwriteChoice cancel}
+    set overwriteChoice ""
+    center $w
+    update
+    catch {grab $w}
+    focus $w.b.skip
+    vwait fm::overwriteChoice
+    set res $overwriteChoice
+    if {$res eq ""} { set res cancel }
     catch {grab release $w}
     destroy $w
     return $res
@@ -192,6 +288,8 @@ proc fm::progressOpen {title total} {
     pack $w.l -fill x -padx 10 -pady {10 4}
     pack $w.p -fill x -padx 10
     pack $w.c -pady 8
+    bind $w <Escape> {set fm::cancelFlag 1}
+    wm protocol $w WM_DELETE_WINDOW {set fm::cancelFlag 1}
     center $w
     update
     catch {grab $w}
@@ -247,31 +345,65 @@ proc fm::showText {title content} {
 }
 
 proc fm::hexdump {data} {
-    set out {}
+    variable hexMap
+    variable asciiMap
+    if {![llength $hexMap]} {
+        for {set b 0} {$b < 256} {incr b} {
+            set ch [binary format c $b]
+            lappend hexMap $ch [format "%02x " $b]
+            if {$b < 32 || $b > 126} {
+                lappend asciiMap $ch .
+            }
+        }
+    }
     set len [string length $data]
-    for {set i 0} {$i < $len} {incr i 16} {
-        set chunk [string range $data $i [expr {$i + 15}]]
-        binary scan $chunk H* hex
-        set hex [regsub -all {..} $hex {& }]
-        set ascii [regsub -all {[^\x20-\x7e]} $chunk .]
-        lappend out [format "%08x  %-48s %s" $i $hex $ascii]
+    if {$len == 0} { return "" }
+    set allhex [string map $hexMap $data]
+    set allascii [string map $asciiMap $data]
+    set out {}
+    for {set i 0; set h 0} {$i < $len} {incr i 16; incr h 48} {
+        lappend out [format "%08x  %-48s %s" $i \
+            [string range $allhex $h [expr {$h + 47}]] \
+            [string range $allascii $i [expr {$i + 15}]]]
     }
     return [join $out \n]
 }
 
-proc fm::viewFind {w} {
+proc fm::viewFocusFind {w} {
+    focus $w.bar.e
+    $w.bar.e selection range 0 end
+    $w.bar.e icursor end
+}
+
+proc fm::viewFind {w {dir forward}} {
     set s [$w.bar.e get]
     if {$s eq ""} return
     set t $w.t
-    set start 1.0
-    if {"findpos" in [$t mark names]} { set start [$t index findpos] }
-    set idx [$t search -nocase -- $s $start end]
-    if {$idx eq ""} { set idx [$t search -nocase -- $s 1.0 end] }
+    if {$dir eq "backward"} {
+        set start end
+        if {"findpos" in [$t mark names]} { set start [$t index "findpos - 1 chars"] }
+        set idx [$t search -backwards -nocase -- $s $start 1.0]
+        if {$idx eq ""} { set idx [$t search -backwards -nocase -- $s end 1.0] }
+    } else {
+        set start 1.0
+        if {"findpos" in [$t mark names]} { set start [$t index findpos] }
+        set idx [$t search -nocase -- $s $start end]
+        if {$idx eq ""} { set idx [$t search -nocase -- $s 1.0 end] }
+    }
     if {$idx eq ""} { bell; return }
-    $t tag remove sel 1.0 end
-    $t tag add sel $idx "$idx + [string length $s] chars"
+    set endIdx "$idx + [string length $s] chars"
+    $t tag remove findhit 1.0 end
+    $t tag add findhit $idx $endIdx
+    $t tag raise findhit
     $t see $idx
-    $t mark set findpos "$idx + 1 chars"
+    if {$dir eq "backward"} {
+        $t mark set findpos $idx
+    } else {
+        $t mark set findpos "$idx + 1 chars"
+    }
+    if {[focus] eq $t} {
+        $t mark set insert $idx
+    }
 }
 
 proc fm::viewRender {w} {
@@ -280,13 +412,18 @@ proc fm::viewRender {w} {
     $t configure -state normal
     $t delete 1.0 end
     if {$V($w,mode) eq "hex"} {
-        $t insert end [hexdump [string range $V($w,data) 0 524287]]
+        set hexLimit 524288
+        $t insert end [hexdump [string range $V($w,data) 0 [expr {$hexLimit - 1}]]]
+        if {[string length $V($w,data)] > $hexLimit} {
+            $t insert end "\n\n--- Hex view truncated at 512 KB ---"
+        }
         $w.bar.mode configure -text "Text"
     } else {
         $t insert end [string map {\r\n \n} [encoding convertfrom utf-8 $V($w,data)]]
         $w.bar.mode configure -text "Hex"
     }
     $t configure -state disabled
+    $t tag remove findhit 1.0 end
     $t mark unset findpos
 }
 
@@ -305,10 +442,21 @@ proc fm::viewFile {path} {
     variable winCount
     variable V
     variable wrap
-    if {[catch {set fd [open $path rb]} e]} { err $e; return }
-    set data [read $fd 2097152]
-    set more [expr {![eof $fd]}]
-    close $fd
+    if {![file isfile $path]} {
+        err "Cannot view non-regular file:\n$path"
+        return
+    }
+    set fd ""
+    if {[catch {
+        set fd [open $path rb]
+        set data [read $fd 2097152]
+        set more [expr {![eof $fd]}]
+    } e]} {
+        if {$fd ne ""} { catch {close $fd} }
+        err $e
+        return
+    }
+    catch {close $fd}
     set w .view[incr winCount]
     toplevel $w
     set ttl "View: $path"
@@ -321,6 +469,7 @@ proc fm::viewFile {path} {
 
     text $w.t -wrap none -font TkFixedFont -yscrollcommand [list $w.sy set] \
         -xscrollcommand [list $w.sx set]
+    $w.t tag configure findhit -background #ffe066 -foreground black
     ttk::scrollbar $w.sy -command [list $w.t yview]
     ttk::scrollbar $w.sx -orient horizontal -command [list $w.t xview]
     ttk::frame $w.bar
@@ -340,23 +489,29 @@ proc fm::viewFile {path} {
     grid rowconfigure $w 0 -weight 1
     grid columnconfigure $w 0 -weight 1
 
-    bind $w.bar.e <Return> [list fm::viewFind $w]
-    bind $w <F7>       "[list focus $w.bar.e]; break"
-    bind $w <Control-f> "[list focus $w.bar.e]; break"
-    bind $w <F3>       [list destroy $w]
-    bind $w <F10>      [list destroy $w]
-    bind $w <Escape>   [list destroy $w]
-    bind $w.t <q>      [list destroy $w]
-    bind $w.t <n>      [list fm::viewFind $w]
-    bind $w <Destroy>  [list fm::viewCleanup $w %W]
+    bind $w.bar.e <Return>   [list fm::viewFind $w forward]
+    bind $w.bar.e <KP_Enter> [list fm::viewFind $w forward]
+    bind $w.bar.e <Escape>   "[list focus $w.t]; break"
+    bind $w <F7>             "[list fm::viewFocusFind $w]; break"
+    bind $w <Control-f>      "[list fm::viewFocusFind $w]; break"
+    bind $w <Control-F>      "[list fm::viewFocusFind $w]; break"
+    bind $w <F3>             [list destroy $w]
+    bind $w <F10>            [list destroy $w]
+    bind $w <Escape>         [list destroy $w]
+    bind $w.t <q>            [list destroy $w]
+    bind $w.t <n>            [list fm::viewFind $w forward]
+    bind $w.t <N>            [list fm::viewFind $w backward]
+    bind $w <Destroy>        [list fm::viewCleanup $w %W]
     viewRender $w
     focus $w.t
 }
 
 proc fm::viewCleanup {w src} {
     variable V
+    variable wrap
     if {$src ne $w} return
     array unset V $w,*
+    unset -nocomplain wrap($w)
 }
 
 proc fm::editMod {w} {
@@ -410,14 +565,23 @@ proc fm::writeFile {path bytes} {
     set dir [file dirname $path]
     set fd ""
     set tmp ""
+    set lastErr ""
     for {set attempt 0} {$attempt < 100} {incr attempt} {
         set candidate [file join $dir ".[file tail $path].[pid].[clock clicks].[incr saveSerial].tmp"]
-        if {![catch {set fd [open $candidate {WRONLY CREAT EXCL} 0666]}]} {
+        if {![catch {set fd [open $candidate {WRONLY CREAT EXCL} 0666]} lastErr]} {
             set tmp $candidate
             break
         }
+        if {[lindex $::errorCode 0] ne "POSIX" || [lindex $::errorCode 1] ne "EEXIST"} {
+            break
+        }
     }
-    if {$fd eq ""} { error "Cannot create a temporary file beside $path" }
+    if {$fd eq ""} {
+        if {$lastErr ne ""} {
+            error $lastErr
+        }
+        error "Cannot create a temporary file beside $path"
+    }
 
     set code [catch {
         fconfigure $fd -translation binary -encoding binary
@@ -436,6 +600,20 @@ proc fm::writeFile {path bytes} {
     if {$code} { return -code error $message }
 }
 
+proc fm::editCleanup {w src} {
+    variable E
+    variable wrap
+    if {$src ne $w} return
+    array unset E $w,*
+    unset -nocomplain wrap($w)
+}
+
+proc fm::editCursor {w} {
+    if {![winfo exists $w.t] || ![winfo exists $w.bar.pos]} return
+    lassign [split [$w.t index insert] .] ln col
+    $w.bar.pos configure -text "Ln $ln, Col [expr {$col + 1}]"
+}
+
 proc fm::editClose {w} {
     variable E
     if {[$w.t edit modified]} {
@@ -452,6 +630,7 @@ proc fm::editClose {w} {
 proc fm::editFile {path} {
     variable winCount
     variable E
+    variable wrap
     set path [file normalize $path]
     foreach key [array names E *,path] {
         set existing [string range $key 0 [expr {[string last , $key] - 1}]]
@@ -463,14 +642,25 @@ proc fm::editFile {path} {
     }
     set data ""
     if {[file exists $path]} {
+        if {![file isfile $path]} {
+            err "Cannot edit non-regular file:\n$path"
+            return
+        }
         if {[file size $path] > 5242880} {
             set r [tk_messageBox -type yesno -icon warning -message \
                 "This file is larger than 5 MB. Open it in the editor anyway?"]
             if {$r ne "yes"} return
         }
-        if {[catch {set fd [open $path rb]} e]} { err $e; return }
-        set data [read $fd]
-        close $fd
+        set fd ""
+        if {[catch {
+            set fd [open $path rb]
+            set data [read $fd]
+        } e]} {
+            if {$fd ne ""} { catch {close $fd} }
+            err $e
+            return
+        }
+        catch {close $fd}
         if {[string first \0 [string range $data 0 8191]] >= 0} {
             set r [tk_messageBox -type yesno -icon warning -message \
                 "This looks like a binary file. Edit it as text anyway?"]
@@ -485,19 +675,25 @@ proc fm::editFile {path} {
     wm geometry $w 820x600
     set E($w,path) $path
     set E($w,crlf) $crlf
+    set wrap($w) 0
 
     text $w.t -wrap none -font TkFixedFont -undo 1 -yscrollcommand [list $w.sy set] \
         -xscrollcommand [list $w.sx set]
+    $w.t tag configure findhit -background #ffe066 -foreground black
     ttk::scrollbar $w.sy -command [list $w.t yview]
     ttk::scrollbar $w.sx -orient horizontal -command [list $w.t xview]
     ttk::frame $w.bar
     ttk::button $w.bar.save -text "Save (Ctrl+S)" -command [list fm::editSave $w]
+    ttk::checkbutton $w.bar.wrap -text Wrap -variable fm::wrap($w) \
+        -command [list fm::viewWrap $w]
     ttk::label $w.bar.l -text "Find:"
     ttk::entry $w.bar.e -width 24
+    ttk::label $w.bar.pos -text "Ln 1, Col 1" -width 14 -anchor e
     ttk::button $w.bar.close -text "Close (Esc)" -command [list fm::editClose $w]
-    pack $w.bar.save $w.bar.l -side left -padx 4
+    pack $w.bar.save $w.bar.wrap $w.bar.l -side left -padx 4
     pack $w.bar.e -side left -padx 2
     pack $w.bar.close -side right -padx 4
+    pack $w.bar.pos -side right -padx 6
     grid $w.t  -row 0 -column 0 -sticky nsew
     grid $w.sy -row 0 -column 1 -sticky ns
     grid $w.sx -row 1 -column 0 -sticky ew
@@ -506,17 +702,28 @@ proc fm::editFile {path} {
     grid columnconfigure $w 0 -weight 1
 
     $w.t insert 1.0 $data
+    $w.t mark set insert 1.0
     $w.t edit reset
     $w.t edit modified 0
     bind $w.t <<Modified>> [list fm::editMod $w]
-    bind $w.bar.e <Return> [list fm::viewFind $w]
-    bind $w <Control-s> "[list fm::editSave $w]; break"
-    bind $w <F2>        "[list fm::editSave $w]; break"
-    bind $w <Control-f> "[list focus $w.bar.e]; break"
-    bind $w <F10>       [list fm::editClose $w]
-    bind $w <Escape>    [list fm::editClose $w]
+    bind $w.t <KeyRelease> [list fm::editCursor $w]
+    bind $w.t <ButtonRelease-1> [list fm::editCursor $w]
+    bind $w.bar.e <Return>   [list fm::viewFind $w forward]
+    bind $w.bar.e <KP_Enter> [list fm::viewFind $w forward]
+    bind $w.bar.e <Escape>   "[list focus $w.t]; break"
+    bind $w <Control-s>  "[list fm::editSave $w]; break"
+    bind $w <Control-S>  "[list fm::editSave $w]; break"
+    bind $w <F2>         "[list fm::editSave $w]; break"
+    bind $w <Control-f>  "[list fm::viewFocusFind $w]; break"
+    bind $w <Control-F>  "[list fm::viewFocusFind $w]; break"
+    bind $w <F3>         "[list fm::viewFind $w forward]; break"
+    bind $w <Shift-F3>   "[list fm::viewFind $w backward]; break"
+    bind $w <F10>        [list fm::editClose $w]
+    bind $w <Escape>     [list fm::editClose $w]
+    bind $w <Destroy>    [list fm::editCleanup $w %W]
     wm protocol $w WM_DELETE_WINDOW [list fm::editClose $w]
     editMod $w
+    editCursor $w
     focus $w.t
 }
 
@@ -531,7 +738,7 @@ proc fm::cmp {col rev a b} {
     switch -- $col {
         size    { set r [expr {$as < $bs ? -1 : ($as > $bs ? 1 : 0)}] }
         date    { set r [expr {$am < $bm ? -1 : ($am > $bm ? 1 : 0)}] }
-        ext     { set r [string compare -nocase [file extension $an] [file extension $bn]] }
+        ext     { set r [string compare -nocase [fileExt $an] [fileExt $bn]] }
         default { set r [string compare -nocase $an $bn] }
     }
     if {$r == 0} { set r [string compare -nocase $an $bn] }
@@ -595,11 +802,14 @@ proc fm::updateStatus {side} {
         set m [dict exists $P($side,marked) $name]
         if {$isdir} {
             incr nd
+            set ds 0
+            if {[dict exists $P($side,dsize) $name]} {
+                set ds [dict get $P($side,dsize) $name]
+                incr bytes $ds
+            }
             if {$m} {
                 incr md
-                if {[dict exists $P($side,dsize) $name]} {
-                    incr mbytes [dict get $P($side,dsize) $name]
-                }
+                incr mbytes $ds
             }
         } else {
             incr nf
@@ -624,6 +834,7 @@ proc fm::curEntry {{side ""}} {
 
 proc fm::refresh {side {select ""}} {
     variable P
+    variable active
     variable showHidden
     set t .main.$side.tree
     set dir $P($side,path)
@@ -631,7 +842,12 @@ proc fm::refresh {side {select ""}} {
     while {![file isdirectory $dir] && [file dirname $dir] ne $dir} {
         set dir [file dirname $dir]
     }
-    set P($side,path) $dir
+    if {$dir ne $P($side,path)} {
+        set P($side,path) $dir
+        set P($side,dsize)  [dict create]
+        set P($side,marked) [dict create]
+        if {$side eq $active} updatePrompt
+    }
 
     if {$select eq ""} {
         set cur [curEntry $side]
@@ -648,10 +864,15 @@ proc fm::refresh {side {select ""}} {
     set entries {}
     foreach f [listDir $dir $showHidden] {
         if {[catch {file lstat $f st}]} continue
+        set name   [file tail $f]
         set islink [expr {$st(type) eq "link"}]
         set isdir  [file isdirectory $f]
-        lappend entries [list [file tail $f] $isdir \
-            [expr {$isdir ? 0 : $st(size)}] $st(mtime) $islink \
+        if {$isdir} {
+            set sz [expr {[dict exists $P($side,dsize) $name] ? [dict get $P($side,dsize) $name] : 0}]
+        } else {
+            set sz $st(size)
+        }
+        lappend entries [list $name $isdir $sz $st(mtime) $islink \
             [permString $st(mode) $isdir $islink]]
         unset st
     }
@@ -685,27 +906,49 @@ proc fm::refresh {side {select ""}} {
 }
 
 proc fm::refreshBoth {} {
+    variable P
+    set P(left,dsize)  [dict create]
+    set P(right,dsize) [dict create]
     refresh left
     refresh right
+}
+
+proc fm::resetTypeAhead {} {
+    variable typeBuf
+    variable typeAfter
+    set typeBuf ""
+    after cancel $typeAfter
+    set typeAfter ""
 }
 
 proc fm::cd {side dir {select ""}} {
     variable P
     variable active
-    set dir [file normalize $dir]
+    if {[catch {file normalize $dir} dir]} {
+        err "Invalid directory:\n$dir"
+        return 0
+    }
     if {![file isdirectory $dir]} { err "Not a directory:\n$dir"; return 0 }
-    if {![file readable $dir] || ![file executable $dir]} {
+    if {![file readable $dir] ||
+        ($::tcl_platform(platform) ne "windows" && ![file executable $dir])} {
         err "Cannot access directory:\n$dir"
         return 0
     }
     if {$dir ne $P($side,path)} {
+        set P($side,prev)   $P($side,path)
         set P($side,dsize)  [dict create]
         set P($side,marked) [dict create]
     }
+    resetTypeAhead
     set P($side,path) $dir
     refresh $side $select
     if {$side eq $active} updatePrompt
     return 1
+}
+
+proc fm::cdActive {dir} {
+    variable active
+    cd $active $dir
 }
 
 proc fm::up {{side ""}} {
@@ -758,8 +1001,11 @@ proc fm::enter {{side ""}} {
     }
 }
 
-proc fm::onDouble {w x y} {
-    if {[$w identify region $x $y] in {tree cell}} enter
+proc fm::onDouble {side w x y} {
+    if {[$w identify region $x $y] in {tree cell}} {
+        setActive $side
+        enter $side
+    }
 }
 
 proc fm::openExternal {path} {
@@ -768,7 +1014,7 @@ proc fm::openExternal {path} {
             err "Cannot open:\n$path\n\n$e"
         }
     } elseif {$::tcl_platform(os) eq "Darwin"} {
-        if {[catch {exec open $path >/dev/null 2>/dev/null &} e]} {
+        if {[catch {exec open -- $path >/dev/null 2>/dev/null &} e]} {
             err "Cannot open:\n$path\n\n$e"
         }
     } else {
@@ -795,6 +1041,7 @@ proc fm::setActive {side} {
     variable active
     variable ibg
     variable ifg
+    if {$side ne $active} { resetTypeAhead }
     set active $side
     foreach s {left right} {
         if {![winfo exists .main.$s.path]} continue
@@ -862,6 +1109,15 @@ proc fm::toggleReverse {} {
     refresh $active
 }
 
+proc fm::syncSortMenu {} {
+    variable active
+    variable P
+    variable menuSort
+    variable menuRev
+    set menuSort $P($active,sort)
+    set menuRev  $P($active,rev)
+}
+
 proc fm::toggleHidden {} {
     variable showHidden
     set showHidden [expr {!$showHidden}]
@@ -896,9 +1152,9 @@ proc fm::setMark {side name on} {
     }
 }
 
-proc fm::calcDirSize {side name} {
+proc fm::calcDirSize {side name {force 0}} {
     variable P
-    if {[dict exists $P($side,dsize) $name]} return
+    if {!$force && [dict exists $P($side,dsize) $name]} return
     . configure -cursor watch
     update idletasks
     lassign [treeSize [file join $P($side,path) $name]] nf nd bytes
@@ -982,6 +1238,8 @@ proc fm::opSources {side} {
 }
 
 # Type-ahead: typing letters jumps to the first matching file name.
+# Repeating the same character cycles through names starting with it when no
+# longer prefix matches.
 proc fm::typeAhead {side ch state} {
     variable P
     variable typeBuf
@@ -992,15 +1250,35 @@ proc fm::typeAhead {side ch state} {
     after cancel $typeAfter
     set typeAfter [after 1200 {set fm::typeBuf ""}]
     set t .main.$side.tree
+    set kids [$t children {}]
+    if {![llength $kids]} return
     set len [string length $typeBuf]
-    foreach id [$t children {}] {
+    foreach id $kids {
         set n [lindex [dict get $P($side,items) $id] 0]
         if {$n eq ".."} continue
         if {[string equal -nocase -length $len $typeBuf $n]} {
             $t selection set $id
             $t focus $id
             $t see $id
-            break
+            return
+        }
+    }
+    # If repeated single character (e.g. "aa") had no prefix match, cycle
+    # to the next entry starting with that character after the current row.
+    if {$len > 1 && [string equal -nocase $typeBuf [string repeat $ch $len]]} {
+        set typeBuf $ch
+        set sel [$t selection]
+        set pos [expr {$sel ne "" ? [lsearch -exact $kids [lindex $sel 0]] : -1}]
+        set ordered [concat [lrange $kids [expr {$pos + 1}] end] [lrange $kids 0 $pos]]
+        foreach id $ordered {
+            set n [lindex [dict get $P($side,items) $id] 0]
+            if {$n eq ".."} continue
+            if {[string equal -nocase -length 1 $ch $n]} {
+                $t selection set $id
+                $t focus $id
+                $t see $id
+                return
+            }
         }
     }
 }
@@ -1025,9 +1303,13 @@ proc fm::copyItem {from to} {
         set to [file join $to [file tail $from]]
     }
 
+    if {$from eq $to} {
+        error "Source and destination are identical: $from"
+    }
+
     if {$st(type) eq "link"} {
         if {[pathExists $to]} {
-            if {[file isdirectory $to] && [file type $to] ne "link"} {
+            if {[isRealDir $to]} {
                 error "Cannot overwrite directory with link: $to"
             }
             file delete -force -- $to
@@ -1039,7 +1321,10 @@ proc fm::copyItem {from to} {
     }
 
     if {$st(type) eq "directory"} {
-        if {[file isdirectory $to]} {
+        if {[isSubpath $from $to]} {
+            error "Cannot copy a directory into itself: $from"
+        }
+        if {[isRealDir $to]} {
             # Merge into an existing directory.
             foreach c [listDir $from] {
                 copyItem $c [file join $to [file tail $c]]
@@ -1055,7 +1340,7 @@ proc fm::copyItem {from to} {
     }
 
     if {[pathExists $to]} {
-        if {[file isdirectory $to]} {
+        if {[isRealDir $to]} {
             error "Cannot overwrite directory with file: $to"
         }
         file delete -force -- $to
@@ -1068,14 +1353,38 @@ proc fm::copyItem {from to} {
 }
 
 proc fm::moveItem {from to} {
-    set fromIsDir [expr {[file isdirectory $from] && [file type $from] ne "link"}]
-    if {$fromIsDir && [file isdirectory $to]} {
+    set from [file normalize $from]
+    set to [file normalize $to]
+
+    if {[catch {file lstat $from st}]} {
+        error "Cannot inspect source: $from"
+    }
+
+    set fromIsDir [expr {$st(type) eq "directory"}]
+    if {!$fromIsDir && [file isdirectory $to] &&
+        [file tail $to] ne [file tail $from]} {
+        set to [file join $to [file tail $from]]
+    }
+
+    if {$from eq $to} {
+        error "Source and destination are identical: $from"
+    }
+
+    if {$fromIsDir && [isSubpath $from $to]} {
+        error "Cannot move a directory into itself: $from"
+    }
+
+    if {!$fromIsDir && [isRealDir $to]} {
+        error "Cannot overwrite directory with $st(type): $to"
+    }
+
+    if {$fromIsDir && [isRealDir $to]} {
         copyItem $from $to
         file delete -force -- $from
         return
     }
     if {[catch {file rename -force -- $from $to}]} {
-        # e.g. across file systems
+        # e.g. across file systems or replacing a non-directory with a directory
         copyItem $from $to
         file delete -force -- $from
     }
@@ -1106,7 +1415,7 @@ proc fm::transfer {mode} {
     if {$target eq ""} return
     set target [absPath $dstdir $target]
 
-    if {$n > 1 && ![file exists $target]} {
+    if {$n > 1 && ![pathExists $target]} {
         set r [tk_messageBox -type yesno -icon question -title $verb \
             -message "Directory\n$target\ndoes not exist. Create it?"]
         if {$r ne "yes"} return
@@ -1138,19 +1447,19 @@ proc fm::transfer {mode} {
             lappend errors "$name: source and destination are identical"
             continue
         }
-        if {[file isdirectory $from] && [string first "$nfrom/" "$nto/"] == 0} {
+        if {[isRealDir $from] && [isSubpath $nfrom $nto]} {
             lappend errors "$name: cannot $mode a directory into itself"
             continue
         }
         if {[pathExists $to]} {
             if {$policy eq "ask"} {
-                set r [tk_dialog .ask "Confirm overwrite" \
-                    "\"$to\"\nalready exists.\n\nOverwrite it?" questhead 0 \
-                    Overwrite "Overwrite All" Skip Cancel]
+                set parent [expr {$useProg ? ".prog" : "."}]
+                set r [confirmOverwrite $to $parent]
                 switch -- $r {
-                    1 { set policy all }
-                    2 { continue }
-                    3 { set cancelFlag 1; break }
+                    overwrite {}
+                    all    { set policy all }
+                    skip   { continue }
+                    default { set cancelFlag 1; break }
                 }
             }
         }
@@ -1158,11 +1467,12 @@ proc fm::transfer {mode} {
             if {$mode eq "copy"} { copyItem $from $to } else { moveItem $from $to }
         } e]} {
             lappend errors "$name: $e"
+        } else {
+            dict unset P($src,marked) $name
         }
     }
     . configure -cursor ""
     if {$useProg} progressClose
-    set P($src,marked) [dict create]
     refreshBoth
     if {[llength $errors]} { showErrors $errors }
 }
@@ -1173,6 +1483,7 @@ proc fm::actMove {} { transfer move }
 proc fm::actDelete {} {
     variable active
     variable P
+    variable cancelFlag
     set names [opSources $active]
     if {![llength $names]} return
     set n [llength $names]
@@ -1182,15 +1493,25 @@ proc fm::actDelete {} {
         -message "Delete $n item(s)?\n\n$lst"]
     if {$r ne "yes"} return
     set errors {}
+    set i 0
+    set useProg [expr {$n > 1}]
+    if {$useProg} { progressOpen "Delete" $n }
     . configure -cursor watch
     update idletasks
     foreach name $names {
+        if {$useProg} {
+            progressStep "Delete: $name" $i
+            if {$cancelFlag} break
+        }
+        incr i
         if {[catch {file delete -force -- [file join $P($active,path) $name]} e]} {
             lappend errors "$name: $e"
+        } else {
+            dict unset P($active,marked) $name
         }
     }
     . configure -cursor ""
-    set P($active,marked) [dict create]
+    if {$useProg} progressClose
     refreshBoth
     if {[llength $errors]} { showErrors $errors }
 }
@@ -1201,8 +1522,16 @@ proc fm::actMkdir {} {
     set name [prompt "Create directory" "New directory name:" ""]
     if {$name eq ""} return
     set path [absPath $P($active,path) $name]
+    if {[pathExists $path]} {
+        err "Already exists:\n$path"
+        return
+    }
     if {[catch {file mkdir $path} e]} { err $e; return }
-    set first [lindex [file split $name] 0]
+    set parts [file split $name]
+    while {[llength $parts] > 1 && [lindex $parts 0] eq "."} {
+        set parts [lrange $parts 1 end]
+    }
+    set first [lindex $parts 0]
     refreshBoth
     refresh $active $first
 }
@@ -1213,11 +1542,19 @@ proc fm::actNewFile {} {
     set name [prompt "Edit new file" "File name:" ""]
     if {$name eq ""} return
     set path [absPath $P($active,path) $name]
-    if {![file exists $path]} {
+    if {[file isdirectory $path]} {
+        err "Cannot edit a directory:\n$path"
+        return
+    }
+    if {![pathExists $path]} {
         if {[catch {close [open $path w]} e]} { err $e; return }
     }
+    set parts [file split $name]
+    while {[llength $parts] > 1 && [lindex $parts 0] eq "."} {
+        set parts [lrange $parts 1 end]
+    }
     refreshBoth
-    refresh $active [file tail $path]
+    refresh $active [lindex $parts 0]
     editFile $path
 }
 
@@ -1234,15 +1571,36 @@ proc fm::actRename {} {
     set to   [absPath $P($active,path) $new]
     set nfrom [file normalize $from]
     set nto [file normalize $to]
-    if {[file isdirectory $from] && [string first "$nfrom/" "$nto/"] == 0} {
+    if {$nfrom eq $nto} return
+    if {[isRealDir $from] && [isSubpath $nfrom $nto]} {
         err "Cannot rename a directory into itself:\n$to"
         return
     }
-    if {[pathExists $to]} {
-        set r [tk_messageBox -type yesno -icon warning -message "\"$to\" already exists. Overwrite?"]
+    set sameInode 0
+    if {[string equal -nocase $nfrom $nto] &&
+        ![catch {file lstat $from s1}] && ![catch {file lstat $to s2}] &&
+        $s1(dev) == $s2(dev) && $s1(ino) == $s2(ino)} {
+        set sameInode 1
+    }
+    if {!$sameInode && [pathExists $to]} {
+        if {[isRealDir $to]} {
+            err "Cannot overwrite directory:\n$to"
+            return
+        }
+        set r [tk_messageBox -type yesno -icon warning -default no \
+            -message "\"$to\" already exists. Overwrite?"]
         if {$r ne "yes"} return
     }
-    if {[catch {file rename -force -- $from $to} e]} { err $e; return }
+    if {[catch {
+        if {$sameInode} {
+            file rename -force -- $from $to
+        } else {
+            moveItem $from $to
+        }
+    } e]} {
+        err $e
+        return
+    }
     refreshBoth
     refresh $active [file tail $to]
 }
@@ -1255,7 +1613,7 @@ proc fm::actView {} {
     lassign $cur name isdir
     if {$name eq ".."} return
     if {$isdir} {
-        calcDirSize $active $name
+        calcDirSize $active $name 1
         updateStatus $active
         return
     }
@@ -1299,8 +1657,8 @@ proc fm::actInfo {} {
                     [expr {$st(type) eq "link"}]] [expr {$st(mode) & 4095}]]
             append msg "Modified: [clock format $st(mtime) -format {%Y-%m-%d %H:%M:%S}]\n"
         }
-        if {[file isdirectory $path] && [file type $path] ne "link"} {
-            append msg "\nContains: $nf file(s), [expr {$nd - 1}] sub-directories\n"
+        if {[isRealDir $path]} {
+            append msg "\nContains: $nf file(s), [expr {max(0, $nd - 1)}] sub-directories\n"
         }
         append msg "Total size: [fmtSize $bytes] ($bytes bytes)"
     } else {
@@ -1337,12 +1695,14 @@ proc fm::histMove {d} {
 
 proc fm::cmdRead {fd t} {
     if {![winfo exists $t]} {
+        catch {fileevent $fd readable {}}
         catch {close $fd}
         return
     }
     if {[catch {read $fd} data]} { set data "" }
-    if {$data ne ""} { textAppend $t $data }
+    if {$data ne ""} { textAppend $t [string map {\r\n \n} $data] }
     if {[eof $fd]} {
+        catch {fileevent $fd readable {}}
         fconfigure $fd -blocking 1
         if {[catch {close $fd} e]} {
             textAppend $t "\n[string trim $e]\n"
@@ -1352,33 +1712,68 @@ proc fm::cmdRead {fd t} {
     }
 }
 
+# Parse a standalone built-in "cd" command. Returns {1 target} if $cmd is a
+# simple cd command (not chained with shell operators), or {0 ""} otherwise.
+proc fm::parseCdCommand {cmd} {
+    set cmd [string trim $cmd]
+    if {![regexp {^cd(?:\s+(.*))?$} $cmd -> arg]} {
+        return [list 0 ""]
+    }
+    set arg [string trim $arg]
+    if {$arg eq ""} { return [list 1 ~] }
+    if {[regexp {^'(.*)'$} $arg -> inner] &&
+        [string first ' [string map [list {'\''} ""] $inner]] < 0} {
+        return [list 1 [string map [list {'\''} '] $inner]]
+    }
+    if {[regexp {^"(.*)"$} $arg -> inner] &&
+        [string first \" [string map [list {\"} ""] $inner]] < 0} {
+        return [list 1 [string map [list {\"} \"] $inner]]
+    }
+    if {[regexp {[;&|]} $arg]} {
+        return [list 0 ""]
+    }
+    return [list 1 $arg]
+}
+
 proc fm::runCommand {cmd} {
     variable active
     variable P
     set cmd [string trim $cmd]
     if {$cmd eq ""} return
-    if {[regexp {^cd(\s+(.*))?$} $cmd -> _ arg]} {
-        set arg [string trim $arg]
-        if {$arg eq ""} { set arg ~ }
+    lassign [parseCdCommand $cmd] isCd arg
+    if {$isCd} {
+        if {$arg eq "-"} {
+            if {[info exists P($active,prev)] && $P($active,prev) ne ""} {
+                cd $active $P($active,prev)
+            }
+            return
+        }
         cd $active [absPath $P($active,path) $arg]
         return
     }
-    if {$::tcl_platform(platform) eq "windows"} {
-        set argv [list cmd.exe /c $cmd]
-    } else {
-        set argv [list sh -c $cmd]
-    }
     set old [pwd]
-    ::cd $P($active,path)
-    if {[regexp {&\s*$} $cmd]} {
+    if {[catch {::cd $P($active,path)} e]} {
+        err "Cannot enter directory:\n$P($active,path)\n\n$e"
+        return
+    }
+    set bg [regexp {^(.*[^&])\s*&\s*$} $cmd -> bgcmd]
+    set runCmd [expr {$bg ? [string trim $bgcmd] : $cmd}]
+    if {$::tcl_platform(platform) eq "windows"} {
+        set argv [list cmd.exe /c $runCmd]
+    } else {
+        set argv [list sh -c $runCmd]
+    }
+    if {$bg} {
         # Detached background command, output discarded.
-        catch {exec {*}$argv >/dev/null 2>/dev/null &} e
-        ::cd $old
+        set devnull [expr {$::tcl_platform(platform) eq "windows" ? "NUL:" : "/dev/null"}]
+        set rc [catch {exec {*}$argv >$devnull 2>$devnull &} e]
+        catch {::cd $old}
+        if {$rc} { err $e; return }
         after 800 fm::refreshBoth
         return
     }
     set rc [catch {open [list | {*}$argv 2>@1] r} fd]
-    ::cd $old
+    catch {::cd $old}
     if {$rc} { err $fd; return }
     set t [showText "\$ $cmd" ""]
     fconfigure $fd -blocking 0
@@ -1393,7 +1788,12 @@ proc fm::cmdRun {} {
     set cmd [.cmd.e get]
     .cmd.e delete 0 end
     if {[string trim $cmd] ne ""} {
-        lappend cmdHistory $cmd
+        if {![llength $cmdHistory] || [lindex $cmdHistory end] ne $cmd} {
+            lappend cmdHistory $cmd
+            if {[llength $cmdHistory] > 200} {
+                set cmdHistory [lrange $cmdHistory end-199 end]
+            }
+        }
         set histPos [llength $cmdHistory]
     }
     focusPanel
@@ -1428,12 +1828,12 @@ proc fm::buildBookmarkMenu {} {
     $m add separator
     $m add command -label "Home" -command fm::cdHome
     foreach v [file volumes] {
-        $m add command -label $v -command [list fm::cd $::fm::active $v]
+        $m add command -label $v -command [list fm::cdActive $v]
     }
     if {[llength $bookmarks]} {
         $m add separator
         foreach b $bookmarks {
-            $m add command -label $b -command [list fm::cd $::fm::active $b]
+            $m add command -label $b -command [list fm::cdActive $b]
         }
         $m add separator
         menu $m.rm -tearoff 0
@@ -1453,9 +1853,16 @@ proc fm::popBookmarks {} {
 proc fm::loadConfig {} {
     variable cfgFile
     set d {}
-    if {[file readable $cfgFile] &&
-        ![catch {set fd [open $cfgFile r]; set d [read $fd]; close $fd}]} {
-        if {[catch {dict size $d}]} { set d {} }
+    if {[file readable $cfgFile]} {
+        set fd ""
+        if {![catch {
+            set fd [open $cfgFile r]
+            fconfigure $fd -encoding utf-8
+            set d [read $fd]
+        }]} {
+            if {[catch {dict size $d}]} { set d {} }
+        }
+        if {$fd ne ""} { catch {close $fd} }
     }
     return $d
 }
@@ -1471,16 +1878,7 @@ proc fm::saveConfig {} {
         bookmarks $bookmarks geometry [wm geometry .] active $active \
         sortl [list $P(left,sort) $P(left,rev)] \
         sortr [list $P(right,sort) $P(right,rev)]]
-    set dir [file dirname $cfgFile]
-    if {[catch {
-        set tmp [file join $dir ".tkommander.conf.[pid].[clock clicks].tmp"]
-        set fd [open $tmp w]
-        puts $fd $d
-        close $fd
-        file rename -force -- $tmp $cfgFile
-    }]} {
-        catch {file delete -force -- $tmp}
-    }
+    catch {writeFile $cfgFile [encoding convertto utf-8 "$d\n"]}
 }
 
 proc fm::quit {} {
@@ -1535,8 +1933,8 @@ Selection (marking)
 
 File operations (work on marked items, or on the item under the cursor)
   F2 / Shift+F6           rename
-  F3                      view (text/hex, Find); on directory: compute size
-  F4                      edit            Shift+F4: create and edit new file
+  F3                      view (text/hex, Find: Ctrl+F, n/N); on dir: size
+  F4                      edit (Find: Ctrl+F, F3/Shift+F3); Shift+F4: new file
   F5                      copy to other panel (or to another/new name)
   F6                      move to other panel
   F7                      make directory
@@ -1546,7 +1944,7 @@ File operations (work on marked items, or on the item under the cursor)
 
 Command line (bottom)
   Ctrl+E                  focus command line; Enter runs it in the active panel's
-                          directory; 'cd <dir>' works; end with '&' to detach.
+                          directory; 'cd <dir>' and 'cd -' work; '&' detaches.
   Ctrl+Enter              insert file name under cursor into the command line
   Up/Down                 command history; Esc / Tab: back to panel
 }
@@ -1627,14 +2025,14 @@ proc fm::buildMenu {} {
     .menubar.cmd add separator
     .menubar.cmd add command -label "Command line"      -accelerator Ctrl+E -command fm::focusCmd
 
-    menu .menubar.sort -tearoff 0
+    menu .menubar.sort -tearoff 0 -postcommand fm::syncSortMenu
     .menubar add cascade -label Sort -menu .menubar.sort -underline 0
-    .menubar.sort add command -label "By name"      -command {fm::setSort name}
-    .menubar.sort add command -label "By extension" -command {fm::setSort ext}
-    .menubar.sort add command -label "By size"      -command {fm::setSort size}
-    .menubar.sort add command -label "By date"      -command {fm::setSort date}
+    .menubar.sort add radiobutton -label "By name"      -variable fm::menuSort -value name -command {fm::setSort name}
+    .menubar.sort add radiobutton -label "By extension" -variable fm::menuSort -value ext  -command {fm::setSort ext}
+    .menubar.sort add radiobutton -label "By size"      -variable fm::menuSort -value size -command {fm::setSort size}
+    .menubar.sort add radiobutton -label "By date"      -variable fm::menuSort -value date -command {fm::setSort date}
     .menubar.sort add separator
-    .menubar.sort add command -label "Reverse order" -command fm::toggleReverse
+    .menubar.sort add checkbutton -label "Reverse order" -variable fm::menuRev -command fm::toggleReverse
 
     menu .menubar.bm -tearoff 0 -postcommand fm::buildBookmarkMenu
     .menubar add cascade -label Bookmarks -menu .menubar.bm -underline 0
@@ -1654,11 +2052,11 @@ proc fm::buildPanel {side col} {
     grid $f -row 0 -column $col -sticky nsew -padx 2 -pady 2
 
     label $f.path -textvariable [namespace current]::P($side,path) -anchor w \
-        -padx 4 -pady 2 -cursor hand2
+        -width 1 -padx 4 -pady 2 -cursor hand2
     ttk::treeview $f.tree -columns {size date attr} -selectmode browse \
         -yscrollcommand [list $f.sb set]
     ttk::scrollbar $f.sb -orient vertical -command [list $f.tree yview]
-    label $f.status -anchor w -padx 4 -pady 2 -relief sunken -bd 1
+    label $f.status -anchor w -width 1 -padx 4 -pady 2 -relief sunken -bd 1
 
     grid $f.path   -row 0 -column 0 -columnspan 2 -sticky ew
     grid $f.tree   -row 1 -column 0 -sticky nsew
@@ -1671,6 +2069,7 @@ proc fm::buildPanel {side col} {
     set ifg [$f.path cget -foreground]
 
     set P($side,path)   [file normalize ~]
+    set P($side,prev)   ""
     set P($side,sort)   name
     set P($side,rev)    0
     set P($side,items)  [dict create]
@@ -1696,9 +2095,12 @@ proc fm::buildPanel {side col} {
     bind $f.path <Button-1> [list fm::gotoPrompt $side]
     bind $t <FocusIn>   [list fm::setActive $side]
     bind $t <Button-1>  "+fm::setActive $side"
-    bind $t <Double-Button-1> {fm::onDouble %W %x %y}
+    bind $t <Double-Button-1> [list fm::onDouble $side %W %x %y]
     bind $t <Button-3>  [list fm::contextMenu $side %x %y %X %Y]
-    bind $t <Button-2>  [list fm::contextMenu $side %x %y %X %Y]
+    if {[tk windowingsystem] eq "aqua"} {
+        bind $t <Button-2>         [list fm::contextMenu $side %x %y %X %Y]
+        bind $t <Control-Button-1> [list fm::contextMenu $side %x %y %X %Y]
+    }
     bind $t <KeyPress>  [list fm::typeAhead $side %A %s]
 
     set bindings {
@@ -1718,16 +2120,26 @@ proc fm::buildPanel {side col} {
         <asterisk>          fm::invertMarks
         <KP_Multiply>       fm::invertMarks
         <Control-a>         fm::markAll
+        <Control-A>         fm::markAll
         <Escape>            fm::unmarkAll
         <Control-r>         fm::refreshBoth
+        <Control-R>         fm::refreshBoth
         <Control-h>         fm::toggleHidden
+        <Control-H>         fm::toggleHidden
         <Control-u>         fm::swapPanels
+        <Control-U>         fm::swapPanels
         <Control-b>         fm::addBookmark
+        <Control-B>         fm::addBookmark
         <Control-d>         fm::popBookmarks
+        <Control-D>         fm::popBookmarks
         <Alt-o>             fm::mirror
+        <Alt-O>             fm::mirror
         <Control-l>         fm::gotoPrompt
+        <Control-L>         fm::gotoPrompt
         <Control-e>         fm::focusCmd
+        <Control-E>         fm::focusCmd
         <Control-Return>    fm::insertName
+        <Control-KP_Enter>  fm::insertName
         <Control-backslash> fm::cdRoot
         <Left>              {fm::goPanel left}
         <Right>             {fm::goPanel right}
@@ -1780,11 +2192,12 @@ proc fm::buildUI {} {
     ttk::entry .cmd.e
     pack .cmd.p -side left -padx 2
     pack .cmd.e -side left -fill x -expand 1 -padx 2 -pady 2
-    bind .cmd.e <Return> fm::cmdRun
-    bind .cmd.e <Escape> {.cmd.e delete 0 end; fm::focusPanel}
-    bind .cmd.e <Tab>    {fm::focusPanel; break}
-    bind .cmd.e <Up>     {fm::histMove -1; break}
-    bind .cmd.e <Down>   {fm::histMove 1; break}
+    bind .cmd.e <Return>   fm::cmdRun
+    bind .cmd.e <KP_Enter> fm::cmdRun
+    bind .cmd.e <Escape>   {.cmd.e delete 0 end; fm::focusPanel}
+    bind .cmd.e <Tab>      {fm::focusPanel; break}
+    bind .cmd.e <Up>       {fm::histMove -1; break}
+    bind .cmd.e <Down>     {fm::histMove 1; break}
 
     ttk::frame .main
     grid columnconfigure .main {0 1} -weight 1 -uniform panels
@@ -1810,6 +2223,7 @@ proc fm::buildUI {} {
     bind . <F9>        fm::actInfo
     bind . <F10>       fm::quit
     bind . <Control-q> fm::quit
+    bind . <Control-Q> fm::quit
 }
 
 proc fm::main {} {
@@ -1819,8 +2233,13 @@ proc fm::main {} {
     variable active
 
     set cfg [loadConfig]
-    if {[dict exists $cfg hidden]}    { set showHidden [dict get $cfg hidden] }
-    if {[dict exists $cfg bookmarks]} { set bookmarks [dict get $cfg bookmarks] }
+    if {[dict exists $cfg hidden] && [dict get $cfg hidden] in {0 1}} {
+        set showHidden [dict get $cfg hidden]
+    }
+    if {[dict exists $cfg bookmarks]} {
+        set bms [dict get $cfg bookmarks]
+        if {![catch {llength $bms}]} { set bookmarks $bms }
+    }
 
     buildUI
     wm geometry . 1100x650
@@ -1839,14 +2258,17 @@ proc fm::main {} {
     set dirs [list $home $home]
     if {[dict exists $cfg left]}  { lset dirs 0 [dict get $cfg left] }
     if {[dict exists $cfg right]} { lset dirs 1 [dict get $cfg right] }
-    set i 0
-    foreach a $::argv {
-        if {$i < 2 && [file isdirectory $a]} { lset dirs $i [file normalize $a]; incr i }
+    for {set i 0} {$i < 2 && $i < [llength $::argv]} {incr i} {
+        set a [lindex $::argv $i]
+        if {![catch {file normalize $a} norm] && [file isdirectory $norm]} {
+            lset dirs $i $norm
+        }
     }
     foreach side {left right} d $dirs {
+        if {[catch {file normalize $d} d]} { set d $home }
         while {![file isdirectory $d] && [file dirname $d] ne $d} { set d [file dirname $d] }
         if {![file isdirectory $d]} { set d $home }
-        set P($side,path) [file normalize $d]
+        set P($side,path) $d
         refresh $side
     }
     set start left
